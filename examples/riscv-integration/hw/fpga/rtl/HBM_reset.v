@@ -1,0 +1,1 @@
+../../../../common/u55c/rtl/HBM_reset.v

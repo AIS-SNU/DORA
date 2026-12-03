@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Simulation defaults, overridable with OPS, READ_PCT, CHECK_INTEGRITY and WAVES
+DEFAULT_OPS=1000000           # Total measured 64B reads and writes
+DEFAULT_READ_PCT=50       # 0 to 100
+DEFAULT_CHECK_INTEGRITY=1 # 1 enables data checking, 0 disables it
+DEFAULT_WAVES=0           # 1 records waveforms
+
+usage() {
+    cat <<EOF
+Usage: ./sim [verilator|xsim] [clean|build|run|all]
+  Default simulator: Verilator. With no arguments, run the existing build.
+  clean removes generated files, build compiles, and run uses the existing build.
+  all builds and runs. A simulator name alone also builds and runs.
+  Runtime: READ_PCT=$DEFAULT_READ_PCT (0..100), CHECK_INTEGRITY=$DEFAULT_CHECK_INTEGRITY (0 or 1),
+           OPS=$DEFAULT_OPS (1..10000000), SEED=1 (-2147483648..2147483647),
+           WAVES=$DEFAULT_WAVES (0 or 1).
+  Limits scale with OPS. Override with TIMEOUT (wall time) or TIMEOUT_CYCLES.
+  Build: BUILD_DIR (default: build/<sim> beside this script), JOBS=4,
+         CXX, MAKE, or VIVADO_BIN (directory with xvlog/xelab/xsim).
+         Verilator builds use verilator from PATH.
+EOF
+}
+
+die() { echo "Error: $*" >&2; exit 1; }
+decimal_arg() {
+    local name=$1 value=$2 min=$3 max=$4
+    # Bound the significant digits before using shell integer arithmetic.
+    if [[ $value =~ ^(-?)0*([0-9]{1,10})$ ]]; then
+        value=$(( ${BASH_REMATCH[1]}10#${BASH_REMATCH[2]} ))
+        if ((value >= min && value <= max)); then echo "$value"; return; fi
+    fi
+    die "$name must be an integer from $min to $max"
+}
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; exit 0; fi
+sim=verilator
+action=${1:-run}
+if [[ $action == verilator || $action == xsim ]]; then
+    sim=$action
+    shift
+    action=${1:-all}
+fi
+if [[ $# -gt 1 || ! $action =~ ^(clean|build|run|all)$ ]]; then
+    usage >&2
+    exit 2
+fi
+
+bench=$(cd "$(dirname "$0")" && pwd)
+rtl=$(cd "$bench/../../rtl" && pwd)
+build=${BUILD_DIR:-$bench/build/$sim}
+if [[ $action == clean && ! -d $build ]]; then
+    echo "Nothing to clean for $sim in $build"
+    exit 0
+fi
+mkdir -p "$build"
+cd "$build"
+# The simulator writes fixed filenames for its snapshot and logs.
+exec 9>.sim.lock
+flock 9
+
+if [[ $action == clean ]]; then
+    echo "Cleaning $sim in $PWD"
+    files=("$sim.build.ok" rtl.f run.log)
+    if [[ $sim == verilator ]]; then
+        output_dir=obj_dir
+        files+=(build.log waves.fst)
+    else
+        output_dir=xsim.dir
+        files+=(xvlog.{log,pb} xelab.{log,pb} xsim.{log,jou} xsim_*.backup.{log,jou} waves.wdb)
+    fi
+    removed=0
+    for path in "$output_dir" "${files[@]}"; do
+        [[ -e $path || -L $path ]] || continue
+        if [[ $path == "$output_dir" ]]; then
+            rm -r -- "$path"
+        else
+            rm -- "$path"
+        fi
+        echo "  Removed $path"
+        removed=1
+    done
+    if (( ! removed )); then echo "  Nothing to clean"; fi
+    exit 0
+fi
+
+if [[ $sim == xsim ]]; then
+    xvlog=${VIVADO_BIN:+$VIVADO_BIN/}xvlog
+    xelab=${VIVADO_BIN:+$VIVADO_BIN/}xelab
+    xsim=${VIVADO_BIN:+$VIVADO_BIN/}xsim
+fi
+
+if [[ $action != run ]]; then
+    rm -f "$sim.build.ok"
+    # RTL filelist entries are relative to rtl/. Keep the first occurrence of
+    # every interface, source, and include directory across all three lists.
+    awk 'NF && !/^[[:space:]]*(#|\/\/)/ && !seen[$0]++' \
+        "$rtl/memory_controller/memory_controller.f" \
+        "$rtl/emulator/frontend/frontend.f" \
+        "$rtl/emulator/backend/backend.f" > rtl.f
+    includes=("$bench" "$bench/tb_modules")
+    sources=()
+    while IFS= read -r entry; do
+        case "$entry" in
+            +incdir+*) includes+=("$rtl/${entry#+incdir+}") ;;
+            *) sources+=("$rtl/$entry") ;;
+        esac
+    done < rtl.f
+    sources+=("$bench/tb_modules/tb_axi_if.sv")
+    for source in "$bench"/tb_modules/*.sv; do
+        case ${source##*/} in tb_axi_if.sv|tb_top.sv) continue ;; esac
+        sources+=("$source")
+    done
+    sources+=("$bench/tb_modules/tb_top.sv")
+
+    if [[ $sim == verilator ]]; then
+        command -v verilator >/dev/null || die "verilator not found on PATH"
+        cxx=$(command -v "${CXX:-g++}") || die "set CXX to a C++ compiler with coroutine support"
+        export MAKE=${MAKE:-make}
+        command -v "$MAKE" >/dev/null || die "set MAKE to GNU make"
+        verilator --binary --timing --assert --trace-fst --top-module tb_top -Wno-fatal \
+            -j "${JOBS:-4}" -MAKEFLAGS "CXX=$cxx LINK=$cxx" \
+            "${includes[@]/#/-I}" "${sources[@]}" 2>&1 | tee build.log
+    else
+        command -v "$xvlog" >/dev/null && command -v "$xelab" >/dev/null || die "set VIVADO_BIN to the Vivado bin directory"
+        flags=()
+        for inc in "${includes[@]}"; do flags+=(-i "$inc"); done
+        "$xvlog" --sv "${flags[@]}" "${sources[@]}"
+        "$xelab" work.tb_top --snapshot tb_top
+        "$xelab" --debug wave work.tb_top --snapshot tb_top_waves
+    fi
+    touch "$sim.build.ok"
+fi
+if [[ $action == build ]]; then exit 0; fi
+[[ -f $sim.build.ok ]] || die "run '$0 $sim build' for this BUILD_DIR first"
+
+read_pct=$(decimal_arg READ_PCT "${READ_PCT:-$DEFAULT_READ_PCT}" 0 100)
+check=${CHECK_INTEGRITY:-$DEFAULT_CHECK_INTEGRITY}
+[[ $check =~ ^[01]$ ]] || die "CHECK_INTEGRITY must be 0 or 1"
+waves=${WAVES:-$DEFAULT_WAVES}
+[[ $waves =~ ^[01]$ ]] || die "WAVES must be 0 or 1"
+ops=$(decimal_arg OPS "${OPS:-$DEFAULT_OPS}" 1 10000000)
+seed=$(decimal_arg SEED "${SEED:-1}" -2147483648 2147483647)
+default_cycles=$(( ops > 10000 ? ops * 100 : 1000000 ))
+default_seconds=$(( ops > 75000 ? (ops + 249) / 250 : 300 ))
+cycles=$(decimal_arg TIMEOUT_CYCLES "${TIMEOUT_CYCLES:-$default_cycles}" 1 2147483647)
+args=("READ_PCT=$read_pct" "CHECK_INTEGRITY=$check" "OPS=$ops" "SEED=$seed" "timeout_cycles=$cycles")
+if [[ $sim == verilator ]]; then
+    cmd=(./obj_dir/Vtb_top "${args[@]/#/+}")
+    if [[ $waves == 1 ]]; then
+        wave_file=waves.fst
+        cmd+=(+WAVES)
+    fi
+else
+    command -v "$xsim" >/dev/null || die "set VIVADO_BIN to the Vivado bin directory"
+    if [[ $waves == 1 ]]; then
+        wave_file=waves.wdb
+        cmd=("$xsim" tb_top_waves --wdb "$wave_file" --tclbatch "$bench/scripts/xsim_waves.tcl")
+    else
+        cmd=("$xsim" tb_top --runall)
+    fi
+    cmd+=(--onerror quit)
+    for arg in "${args[@]}"; do cmd+=(--testplusarg "$arg"); done
+fi
+timeout -k 10 "${TIMEOUT:-$default_seconds}" "${cmd[@]}" 2>&1 | tee run.log
+grep -Eq '^E2E PASS([[:space:]]|$)' run.log || die "simulation ended without E2E PASS"
+if grep -Eiq '^(fatal:|error:|%error)' run.log; then die "simulator reported an error"; fi
+if [[ $waves == 1 ]]; then
+    [[ -s $wave_file ]] || die "waveform missing; rebuild with '$0 $sim build'"
+    echo "Waveform: $PWD/$wave_file"
+fi

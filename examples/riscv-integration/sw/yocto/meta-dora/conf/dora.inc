@@ -1,0 +1,12 @@
+MACHINE = "qemuriscv64"
+DISTRO = "poky"
+DISTRO_FEATURES:append = " systemd usrmerge"
+VIRTUAL-RUNTIME_init_manager = "systemd"
+DISTRO_FEATURES_BACKFILL_CONSIDERED += "sysvinit"
+ROOT_HOME = "/root"
+
+SERIAL_CONSOLES = "115200;ttySIF0"
+KERNEL_IMAGETYPES:forcevariable = "Image"
+KERNEL_IMAGETYPE:forcevariable = "Image"
+RISCV_SBI_PAYLOAD = "Image"
+EXTRA_IMAGEDEPENDS:forcevariable = "opensbi"

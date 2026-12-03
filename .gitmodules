@@ -1,0 +1,6 @@
+[submodule "examples/common/dora-chipyard-rtl"]
+	path = examples/common/dora-chipyard-rtl
+	url = ../dora-chipyard-rtl.git
+[submodule "examples/common/dora-qdma"]
+	path = examples/common/dora-qdma
+	url = ../dora-qdma.git

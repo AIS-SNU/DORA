@@ -1,0 +1,1 @@
+../../../../common/u55c/constraint/u55c.xdc

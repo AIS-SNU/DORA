@@ -1,0 +1,1 @@
+../../common/scripts/program_fpga.sh

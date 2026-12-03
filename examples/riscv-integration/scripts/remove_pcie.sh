@@ -1,0 +1,1 @@
+../../common/scripts/remove_pcie.sh

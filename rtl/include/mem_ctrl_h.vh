@@ -1,0 +1,60 @@
+// Memory Controller Global Header
+`define ROW_ADDR_WIDTH 17
+`define COL_ADDR_WIDTH 6
+`define COL_WIDTH 64
+`define STREAM_NUM 16
+`define STREAM_ID_WIDTH 4
+`define SUBCH_RD_ADDR_DEPTH 16
+`define SUBCH_WR_ADDR_DEPTH 64
+`define TICKET_NUM 16
+`define TICKET_IDX_WIDTH 4
+
+// Transaction info meta data format
+`define TRNS_TYPE_NUM 2 // Supported # of transactions, currently only R/W
+`define TRNS_MDATA_WIDTH (`ROW_ADDR_WIDTH+`COL_ADDR_WIDTH+`TRNS_TYPE_NUM)
+`define TRNS_MDATA_ROW_OFFSET 0
+`define TRNS_MDATA_COL_OFFSET `ROW_ADDR_WIDTH
+`define TRNS_MDATA_R_OFFSET (`TRNS_MDATA_COL_OFFSET+`COL_ADDR_WIDTH)
+`define TRNS_MDATA_W_OFFSET (`TRNS_MDATA_R_OFFSET+1)
+
+// Non-CAS command meta data format
+`define NC_CMD_TYPE_NUM 2 // Supported # of command, currently ACT, PRE
+`define NC_CMD_MDATA_WIDTH (`ROW_ADDR_WIDTH+`NC_CMD_TYPE_NUM)
+`define NC_CMD_MDATA_ROW_OFFSET 0
+`define NC_CMD_MDATA_ACT_OFFSET `ROW_ADDR_WIDTH
+`define NC_CMD_MDATA_PRE_OFFSET (`NC_CMD_MDATA_ACT_OFFSET+1)
+
+// CAS command meta data format
+`define CAS_CMD_TYPE_NUM 3 // Supported # of transactions, currently only R/W/sync
+`define CAS_CMD_MDATA_WIDTH (`COL_ADDR_WIDTH+`CAS_CMD_TYPE_NUM)
+`define CAS_CMD_MDATA_COL_OFFSET 0
+`define CAS_CMD_MDATA_R_OFFSET `COL_ADDR_WIDTH
+`define CAS_CMD_MDATA_W_OFFSET (`CAS_CMD_MDATA_R_OFFSET+1)
+`define CAS_CMD_MDATA_SYNC_OFFSET (`CAS_CMD_MDATA_W_OFFSET+1)
+
+// DRAM command meta data format
+`define DRAM_CMD_TYPE_NUM 7 // Supported # of transactions, currently only R/W/sync
+`define DRAM_CMD_MDATA_WIDTH (`ROW_ADDR_WIDTH+`DRAM_CMD_TYPE_NUM) // Row addr width > col addr width
+`define DRAM_CMD_MDATA_ADDR_OFFSET 0
+`define DRAM_CMD_MDATA_ACT_OFFSET `ROW_ADDR_WIDTH
+`define DRAM_CMD_MDATA_PRE_OFFSET (`DRAM_CMD_MDATA_ACT_OFFSET+1)
+`define DRAM_CMD_MDATA_R_OFFSET (`DRAM_CMD_MDATA_PRE_OFFSET+1)
+`define DRAM_CMD_MDATA_W_OFFSET (`DRAM_CMD_MDATA_R_OFFSET+1)
+`define DRAM_CMD_MDATA_SYNC_OFFSET (`DRAM_CMD_MDATA_W_OFFSET+1)
+`define DRAM_CMD_MDATA_PREAB_OFFSET (`DRAM_CMD_MDATA_SYNC_OFFSET+1)
+`define DRAM_CMD_MDATA_REFAB_OFFSET (`DRAM_CMD_MDATA_PREAB_OFFSET+1)
+
+// Bank Internal Timer Interface
+`define BG_INTERNAL_TIME_NUM 3
+`define BG_INTERNAL_CCDL_OFFSET 0
+`define BG_INTERNAL_WTRL_TRANS_OFFSET 1
+`define BG_INTERNAL_RTWL_OFFSET 2
+
+// Global Timer Interface
+`define GLOB_TIME_NUM 6
+`define GLOB_RRD_OFFSET 0
+`define GLOB_PPD_OFFSET 1
+`define GLOB_CCDS_OFFSET 2
+`define GLOB_WTRS_TRANS_OFFSET 3
+`define GLOB_RTWS_OFFSET 4
+`define GLOB_FAW_OFFSET 5

@@ -1,0 +1,12 @@
++incdir+include
+interfaces/lp_phy_if.sv
+interfaces/ctrl_axis_if.sv
+interfaces/bram_if.sv
+emulator/frontend/src/lp_cmd_handler.sv
+emulator/frontend/src/channel_data.sv
+emulator/frontend/src/bank_data.sv
+emulator/frontend/src/bank_group_data.sv
+emulator/frontend/src/emulator_top_core.sv
+emulator/frontend/wrapper/emulator_top_adapter.sv
+emulator/frontend/wrapper/emulator_top.v
+emulator/frontend/wrapper/emulator_ch_top.v

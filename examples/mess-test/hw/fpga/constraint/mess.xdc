@@ -1,0 +1,1 @@
+add_cells_to_pblock pblock_mem_backend_slr0 [get_cells {design_1_i/mess_test/mess_axi_ctrl_0 design_1_i/mess_test/mess_ch_runner_0 design_1_i/memory_controller/mem_ctrl_ch_32B_0}]

@@ -1,0 +1,1 @@
+../../common/scripts/rescan_pcie.sh

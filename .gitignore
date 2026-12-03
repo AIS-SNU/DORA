@@ -1,0 +1,39 @@
+# Local reviewer artifacts
+/artifact/
+
+# Build products
+build/
+obj_dir/
+*.o
+*.a
+*.build.ok
+.sim.lock
+
+# Test, experiment and run results
+run/
+runs/
+out/
+output/
+outputs/
+results/
+*[-_]results/
+*.log
+*.vcd
+*.fst
+*.wdb
+*.saif
+
+# Vivado and XSim intermediates
+.Xil/
+xsim.dir/
+*.cache/
+*.gen/
+*.runs/
+*.sim/
+*.ip_user_files/
+*.jou
+xvlog.pb
+xelab.pb
+*.dcp
+*.bit
+*.ltx

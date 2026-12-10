@@ -14,9 +14,9 @@ module bank_tile_handler_ch_phy_adapter #(
     parameter BRAM_PHY_ADDR_WIDTH = BRAM_ADDR_WIDTH + SPLIT_RD_WR_BRAM,
 
     // 400 MHz DFI timing
-    parameter TRREFD_RR_DFI_CYC = 8,  // REFSB to REFSB
+    parameter TRREFD_RR_DFI_CYC = 4,  // Minimum REFsb-to-REFsb spacing
     parameter TRREFD_RA_DFI_CYC = 4,  // REFSB to ACT
-    parameter REFSB_INTERVAL_DFI_CYC = 10,  // Requested refresh spacing
+    parameter REFSB_INTERVAL_DFI_CYC = 10,  // Background sweep spacing
     parameter TRFCSB_DFI_CYC = 64,
     parameter REF_RELOAD_EXTRA_DFI_CYC = 10,  // Extra delay before the next refresh sweep
     parameter TRRD_DFI_CYC = 2,

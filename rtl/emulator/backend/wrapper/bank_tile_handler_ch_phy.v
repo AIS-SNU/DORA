@@ -20,9 +20,9 @@ module bank_tile_handler_ch_phy #(
     // TREFI and offset are legacy block design parameters
     parameter TREFI_DFI_CYC = 1024,
     parameter REF_START_OFFSET_DFI_CYC = 0,
-    parameter TRREFD_RR_DFI_CYC = 8,  // REFSB to REFSB
+    parameter TRREFD_RR_DFI_CYC = 4,  // Minimum REFsb-to-REFsb spacing
     parameter TRREFD_RA_DFI_CYC = 4,  // REFSB to ACT
-    parameter REFSB_INTERVAL_DFI_CYC = 10,  // Requested refresh spacing
+    parameter REFSB_INTERVAL_DFI_CYC = 10,  // Background sweep spacing
     parameter TRFCSB_DFI_CYC = 64,
     parameter REF_RELOAD_EXTRA_DFI_CYC = 10,  // Extra delay before the next refresh sweep
     parameter TRRD_DFI_CYC = 2,

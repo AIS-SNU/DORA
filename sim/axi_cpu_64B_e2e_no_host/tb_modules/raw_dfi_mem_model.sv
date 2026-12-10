@@ -5,7 +5,9 @@ module raw_dfi_mem_model #(
   parameter ROW_BITS = 14,
   parameter COL_BITS = 5,
   parameter WRDATA_DELAY = 4,
-  parameter RDATA_DELAY = 8
+  // The next DFI edge samples RD. With 19 stages, valid follows the pin command
+  // by 50 ns at 400 MHz, matching the longer return seen in the U55C PHY model.
+  parameter RDATA_DELAY = 19
 )(
   input                      clk,
   input                      rstn,

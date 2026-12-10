@@ -14,9 +14,9 @@ module bank_tile_handler_ch_phy_core #(
     parameter BRAM_ADDR_WIDTH = $clog2(BURST_BEATS),
 
     // 400 MHz DFI timing
-    parameter TRREFD_RR_DFI_CYC = 8,  // REFSB to REFSB
+    parameter TRREFD_RR_DFI_CYC = 4,  // Minimum REFsb-to-REFsb spacing
     parameter TRREFD_RA_DFI_CYC = 4,  // REFSB to ACT
-    parameter REFSB_INTERVAL_DFI_CYC = 10,  // Requested refresh spacing
+    parameter REFSB_INTERVAL_DFI_CYC = 10,  // Background sweep spacing
     parameter TRFCSB_DFI_CYC = 64,
     parameter REF_RELOAD_EXTRA_DFI_CYC = 10,  // Extra delay before the next refresh sweep
     parameter TRRD_DFI_CYC = 2,
@@ -92,12 +92,6 @@ module bank_tile_handler_ch_phy_core #(
     RF_SWEEP = 2'd1
   } ref_state_t;
 
-  typedef enum logic [1:0] {
-    ROW_REQ_NONE = 2'd0,
-    ROW_REQ_CLOSE = 2'd1,
-    ROW_REQ_OPEN = 2'd2,
-    ROW_REQ_REF = 2'd3
-  } row_req_kind_t;
 
   localparam integer WRDATA_DELAY_CYC = 4;
   localparam integer BRAM_RD_LATENCY_CYC = 2;
@@ -119,12 +113,22 @@ module bank_tile_handler_ch_phy_core #(
     bank_id = {sid, ba};
   endfunction
 
+  function automatic logic [31:0] bank_pair_mask(input logic sid, input logic [3:0] ba0, ba1);
+    return (32'h1 << bank_id(sid, ba0)) | (32'h1 << bank_id(sid, ba1));
+  endfunction
+
   function automatic logic [3:0] alt_bank(input logic [3:0] ba);
     alt_bank = ba ^ 4'h4;
   endfunction
 
   function automatic logic [3:0] bank_pair_to_ba0(input logic [2:0] pair);
     bank_pair_to_ba0 = {pair[2], 1'b0, pair[1:0]};
+  endfunction
+
+  function automatic logic ctrl_targets_pair(input logic [AXIS_DATA_WIDTH-1:0] cmd, input logic [2:0] saved_pair, target_pair);
+    logic [2:0] pair_id;
+    pair_id = (cmd[AXIS_DATA_WIDTH-1] || WRITE_ADDR_FROM_CTRL != 0) ? cmd[16:14] : saved_pair;
+    return (|cmd[AXIS_DATA_WIDTH-1 -: 2]) && (pair_id == target_pair);
   endfunction
 
   function automatic logic [11:0] enc_act_row0(input logic sid, input logic pc, input logic [3:0] ba, input logic [13:0] row);
@@ -164,9 +168,11 @@ module bank_tile_handler_ch_phy_core #(
 
   localparam integer ROW_TIMER_MAX = (TRCDRD_DFI_CYC > TRCDWR_DFI_CYC) ? ((TRCDRD_DFI_CYC > TRP_DFI_CYC) ? ((TRCDRD_DFI_CYC > TRRD_DFI_CYC) ? TRCDRD_DFI_CYC : TRRD_DFI_CYC) : ((TRP_DFI_CYC > TRRD_DFI_CYC) ? TRP_DFI_CYC : TRRD_DFI_CYC)) : ((TRCDWR_DFI_CYC > TRP_DFI_CYC) ? ((TRCDWR_DFI_CYC > TRRD_DFI_CYC) ? TRCDWR_DFI_CYC : TRRD_DFI_CYC) : ((TRP_DFI_CYC > TRRD_DFI_CYC) ? TRP_DFI_CYC : TRRD_DFI_CYC));
   localparam integer ROW_TIMER_WIDTH = (ROW_TIMER_MAX < 2) ? 1 : $clog2(ROW_TIMER_MAX + 1);
-  localparam [ROW_TIMER_WIDTH-1:0] TRRD_TIMER_LOAD = (TRRD_DFI_CYC > 1) ? (TRRD_DFI_CYC - 1) : 0;
-  localparam [ROW_TIMER_WIDTH-1:0] TRCDWR_TIMER_LOAD = (TRCDWR_DFI_CYC > 1) ? (TRCDWR_DFI_CYC - 1) : 0;
-  localparam [ROW_TIMER_WIDTH-1:0] TRCDRD_TIMER_LOAD = (TRCDRD_DFI_CYC > 1) ? (TRCDRD_DFI_CYC - 1) : 0;
+  // Issue paths cover 2 tRRD cycles, 3 tRCD cycles and 3 from the second ACT to a peer ACT
+  localparam integer MIN_OPEN_WAIT = (TRRD_DFI_CYC > 3) ? (TRRD_DFI_CYC - 3) : 0;
+  localparam [ROW_TIMER_WIDTH-1:0] TRRD_TIMER_LOAD = ROW_TIMER_WIDTH'((TRRD_DFI_CYC > 2) ? (TRRD_DFI_CYC - 2) : 0);
+  localparam [ROW_TIMER_WIDTH-1:0] TRCDWR_TIMER_LOAD = ROW_TIMER_WIDTH'((TRCDWR_DFI_CYC > MIN_OPEN_WAIT + 3) ? TRCDWR_DFI_CYC - 3 : MIN_OPEN_WAIT);
+  localparam [ROW_TIMER_WIDTH-1:0] TRCDRD_TIMER_LOAD = ROW_TIMER_WIDTH'((TRCDRD_DFI_CYC > MIN_OPEN_WAIT + 3) ? TRCDRD_DFI_CYC - 3 : MIN_OPEN_WAIT);
   localparam [ROW_TIMER_WIDTH-1:0] TRP_TIMER_LOAD = (TRP_DFI_CYC > 1) ? (TRP_DFI_CYC - 1) : 0;
 
   localparam integer REFSB_INTERVAL_EFFECTIVE_DFI_CYC = (REFSB_INTERVAL_DFI_CYC > TRREFD_RR_DFI_CYC) ? REFSB_INTERVAL_DFI_CYC : TRREFD_RR_DFI_CYC;
@@ -174,14 +180,17 @@ module bank_tile_handler_ch_phy_core #(
   localparam integer REF_GAP_TIMER_WIDTH = (TRREFD_MAX_DFI_CYC < 2) ? 1 : $clog2(TRREFD_MAX_DFI_CYC + 1);
   /* verilator lint_off WIDTHTRUNC */
   localparam [REF_GAP_TIMER_WIDTH-1:0] TRREFD_TIMER_LOAD = (TRREFD_RA_DFI_CYC > 2) ? (TRREFD_RA_DFI_CYC - 2) : 0;
-  localparam [REF_GAP_TIMER_WIDTH-1:0] REF_NEXT_TIMER_LOAD = (REFSB_INTERVAL_EFFECTIVE_DFI_CYC > 3) ? (REFSB_INTERVAL_EFFECTIVE_DFI_CYC - 3) : 0;
+  // The registered grant, bank scan, row arbitration and DFI output already take five cycles.
+  localparam [REF_GAP_TIMER_WIDTH-1:0] REF_NEXT_TIMER_LOAD = (REFSB_INTERVAL_EFFECTIVE_DFI_CYC > 5) ? (REFSB_INTERVAL_EFFECTIVE_DFI_CYC - 5) : 0;
 
   localparam integer REF_RELOAD_GAP_DFI_CYC = TRFCSB_DFI_CYC + REF_RELOAD_EXTRA_DFI_CYC;
   localparam integer REF_RELOAD_TIMER_WIDTH = (REF_RELOAD_GAP_DFI_CYC < 2) ? 1 : $clog2(REF_RELOAD_GAP_DFI_CYC + 1);
   localparam [REF_RELOAD_TIMER_WIDTH-1:0] REF_RELOAD_TIMER_LOAD = (REF_RELOAD_GAP_DFI_CYC > 1) ? (REF_RELOAD_GAP_DFI_CYC - 1) : 0;
   /* verilator lint_on WIDTHTRUNC */
 
-  wire op_sid = OP_SID[0];
+  wire op_sid;
+
+  assign op_sid = OP_SID[0];
 
   assign hbm.dfi_dw_wrdata_mask_p0 = 32'h0000_0000;
   assign hbm.dfi_dw_wrdata_dbi_p0 = 32'h0000_0000;
@@ -219,7 +228,14 @@ module bank_tile_handler_ch_phy_core #(
   logic mrs_lat_done;
 
   init_state_t init_state_n;
-  assign init_state_n = (init_state == INIT_IDLE) ? (init_rst_b ? INIT_MRS : INIT_IDLE) : (init_state == INIT_MRS) ? (!init_rst_b ? INIT_IDLE : (mrs_lat_done ? INIT_READY : INIT_MRS)) : (init_state == INIT_READY) ? (!init_rst_b ? INIT_IDLE : INIT_READY) : INIT_IDLE;
+  always_comb begin
+    init_state_t after_mrs;
+    after_mrs = mrs_lat_done ? INIT_READY : INIT_MRS;
+    init_state_n = (init_state == INIT_READY) ? INIT_READY : INIT_IDLE;
+    init_state_n = (init_state == INIT_MRS) ? after_mrs : init_state_n;
+    init_state_n = (init_state == INIT_IDLE) ? INIT_MRS : init_state_n;
+    init_state_n = init_rst_b ? init_state_n : INIT_IDLE;
+  end
 
   always_ff @(posedge clk) begin
     if (!rstn) begin
@@ -295,38 +311,68 @@ module bank_tile_handler_ch_phy_core #(
   wire [1:0] open_done;
   wire [1:0] close_done;
 
-  wire pc0_ctrl_rd_flag = pc_ctrl_stage_data[0][AXIS_DATA_WIDTH-1];
-  wire pc0_ctrl_wr_flag = pc_ctrl_stage_data[0][AXIS_DATA_WIDTH-2];
-  wire pc1_ctrl_rd_flag = pc_ctrl_stage_data[1][AXIS_DATA_WIDTH-1];
-  wire pc1_ctrl_wr_flag = pc_ctrl_stage_data[1][AXIS_DATA_WIDTH-2];
+  wire pc0_ctrl_rd_flag;
+  wire pc0_ctrl_wr_flag;
+  wire pc1_ctrl_rd_flag;
+  wire pc1_ctrl_wr_flag;
+
+  assign pc0_ctrl_rd_flag = pc_ctrl_stage_data[0][AXIS_DATA_WIDTH-1];
+  assign pc0_ctrl_wr_flag = pc_ctrl_stage_data[0][AXIS_DATA_WIDTH-2];
+  assign pc1_ctrl_rd_flag = pc_ctrl_stage_data[1][AXIS_DATA_WIDTH-1];
+  assign pc1_ctrl_wr_flag = pc_ctrl_stage_data[1][AXIS_DATA_WIDTH-2];
 
   assign pc0_ctrl.ready = ready && !pc_ctrl_stage_valid[0];
   assign pc1_ctrl.ready = ready && !pc_ctrl_stage_valid[1];
 
-  wire pc0_ctrl_stage_load = pc0_ctrl.valid && pc0_ctrl.ready;
-  wire pc1_ctrl_stage_load = pc1_ctrl.valid && pc1_ctrl.ready;
-  wire pc0_ctrl_recv = ready && pc_ctrl_stage_valid[0];
-  wire pc1_ctrl_recv = ready && pc_ctrl_stage_valid[1];
-  wire pc0_ctrl_cmd_recv = pc0_ctrl_recv && (pc0_ctrl_rd_flag || pc0_ctrl_wr_flag);
-  wire pc1_ctrl_cmd_recv = pc1_ctrl_recv && (pc1_ctrl_rd_flag || pc1_ctrl_wr_flag);
-  wire pc0_take_pending_ctrl = (pc_state[0] == PC_IDLE) && pc_ctrl_pending[0];
-  wire pc1_take_pending_ctrl = (pc_state[1] == PC_IDLE) && pc_ctrl_pending[1];
-  wire pc0_take_direct_ctrl = (pc_state[0] == PC_IDLE) && !pc_ctrl_pending[0] && pc0_ctrl_cmd_recv;
-  wire pc1_take_direct_ctrl = (pc_state[1] == PC_IDLE) && !pc_ctrl_pending[1] && pc1_ctrl_cmd_recv;
-  wire pc0_start_ctrl = pc0_take_pending_ctrl || pc0_take_direct_ctrl;
-  wire pc1_start_ctrl = pc1_take_pending_ctrl || pc1_take_direct_ctrl;
-  wire [AXIS_DATA_WIDTH-1:0] pc0_start_ctrl_data = pc_ctrl_pending[0] ? pc_ctrl_pending_data[0] : pc_ctrl_stage_data[0];
-  wire [AXIS_DATA_WIDTH-1:0] pc1_start_ctrl_data = pc_ctrl_pending[1] ? pc_ctrl_pending_data[1] : pc_ctrl_stage_data[1];
-  wire pc0_start_rd = pc0_start_ctrl && pc0_start_ctrl_data[AXIS_DATA_WIDTH-1];
-  wire pc0_start_wr = pc0_start_ctrl && pc0_start_ctrl_data[AXIS_DATA_WIDTH-2];
-  wire pc1_start_rd = pc1_start_ctrl && pc1_start_ctrl_data[AXIS_DATA_WIDTH-1];
-  wire pc1_start_wr = pc1_start_ctrl && pc1_start_ctrl_data[AXIS_DATA_WIDTH-2];
-  wire pc0_bitmap_recv = pc0_ctrl_recv && !pc0_ctrl_rd_flag && !pc0_ctrl_wr_flag;
-  wire pc1_bitmap_recv = pc1_ctrl_recv && !pc1_ctrl_rd_flag && !pc1_ctrl_wr_flag;
-  wire [`COL_WIDTH-1:0] pc0_wr_bitmap_next = pc0_bitmap_recv ? pc_ctrl_stage_data[0][`COL_WIDTH-1:0] : pc_wr_bitmap[0];
-  wire [`COL_WIDTH-1:0] pc1_wr_bitmap_next = pc1_bitmap_recv ? pc_ctrl_stage_data[1][`COL_WIDTH-1:0] : pc_wr_bitmap[1];
-  wire pc0_rd_cap_skip = pc_wr_bitmap[0][rd_cap_cnt[0][5:0]];
-  wire pc1_rd_cap_skip = pc_wr_bitmap[1][rd_cap_cnt[1][5:0]];
+  wire pc0_ctrl_stage_load;
+  wire pc1_ctrl_stage_load;
+  wire pc0_ctrl_recv;
+  wire pc1_ctrl_recv;
+  wire pc0_ctrl_cmd_recv;
+  wire pc1_ctrl_cmd_recv;
+  wire pc0_take_pending_ctrl;
+  wire pc1_take_pending_ctrl;
+  wire pc0_take_direct_ctrl;
+  wire pc1_take_direct_ctrl;
+  wire pc0_start_ctrl;
+  wire pc1_start_ctrl;
+  wire [AXIS_DATA_WIDTH-1:0] pc0_start_ctrl_data;
+  wire [AXIS_DATA_WIDTH-1:0] pc1_start_ctrl_data;
+  wire pc0_start_rd;
+  wire pc0_start_wr;
+  wire pc1_start_rd;
+  wire pc1_start_wr;
+  wire pc0_bitmap_recv;
+  wire pc1_bitmap_recv;
+  wire [`COL_WIDTH-1:0] pc0_wr_bitmap_next;
+  wire [`COL_WIDTH-1:0] pc1_wr_bitmap_next;
+  wire pc0_rd_cap_skip;
+  wire pc1_rd_cap_skip;
+
+  assign pc0_ctrl_stage_load = pc0_ctrl.valid && pc0_ctrl.ready;
+  assign pc1_ctrl_stage_load = pc1_ctrl.valid && pc1_ctrl.ready;
+  assign pc0_ctrl_recv = ready && pc_ctrl_stage_valid[0];
+  assign pc1_ctrl_recv = ready && pc_ctrl_stage_valid[1];
+  assign pc0_ctrl_cmd_recv = pc0_ctrl_recv && (pc0_ctrl_rd_flag || pc0_ctrl_wr_flag);
+  assign pc1_ctrl_cmd_recv = pc1_ctrl_recv && (pc1_ctrl_rd_flag || pc1_ctrl_wr_flag);
+  assign pc0_take_pending_ctrl = (pc_state[0] == PC_IDLE) && pc_ctrl_pending[0];
+  assign pc1_take_pending_ctrl = (pc_state[1] == PC_IDLE) && pc_ctrl_pending[1];
+  assign pc0_take_direct_ctrl = (pc_state[0] == PC_IDLE) && !pc_ctrl_pending[0] && pc0_ctrl_cmd_recv;
+  assign pc1_take_direct_ctrl = (pc_state[1] == PC_IDLE) && !pc_ctrl_pending[1] && pc1_ctrl_cmd_recv;
+  assign pc0_start_ctrl = pc0_take_pending_ctrl || pc0_take_direct_ctrl;
+  assign pc1_start_ctrl = pc1_take_pending_ctrl || pc1_take_direct_ctrl;
+  assign pc0_start_ctrl_data = pc_ctrl_pending[0] ? pc_ctrl_pending_data[0] : pc_ctrl_stage_data[0];
+  assign pc1_start_ctrl_data = pc_ctrl_pending[1] ? pc_ctrl_pending_data[1] : pc_ctrl_stage_data[1];
+  assign pc0_start_rd = pc0_start_ctrl && pc0_start_ctrl_data[AXIS_DATA_WIDTH-1];
+  assign pc0_start_wr = pc0_start_ctrl && pc0_start_ctrl_data[AXIS_DATA_WIDTH-2];
+  assign pc1_start_rd = pc1_start_ctrl && pc1_start_ctrl_data[AXIS_DATA_WIDTH-1];
+  assign pc1_start_wr = pc1_start_ctrl && pc1_start_ctrl_data[AXIS_DATA_WIDTH-2];
+  assign pc0_bitmap_recv = pc0_ctrl_recv && !pc0_ctrl_rd_flag && !pc0_ctrl_wr_flag;
+  assign pc1_bitmap_recv = pc1_ctrl_recv && !pc1_ctrl_rd_flag && !pc1_ctrl_wr_flag;
+  assign pc0_wr_bitmap_next = pc0_bitmap_recv ? pc_ctrl_stage_data[0][`COL_WIDTH-1:0] : pc_wr_bitmap[0];
+  assign pc1_wr_bitmap_next = pc1_bitmap_recv ? pc_ctrl_stage_data[1][`COL_WIDTH-1:0] : pc_wr_bitmap[1];
+  assign pc0_rd_cap_skip = pc_wr_bitmap[0][rd_cap_cnt[0][5:0]];
+  assign pc1_rd_cap_skip = pc_wr_bitmap[1][rd_cap_cnt[1][5:0]];
 
   generate
     if (SPLIT_RD_WR_BRAM != 0) begin : gen_pc0_split_bram_addr
@@ -372,39 +418,83 @@ module bank_tile_handler_ch_phy_core #(
     end
   end
 
-  wire selected_rd_valid_pc0 = (dfi_dw_rddata_valid_q[1:0] != 2'b00);
-  wire selected_rd_valid_pc1 = (dfi_dw_rddata_valid_q[3:2] != 2'b00);
-  wire [255:0] rddata_pc0 = {dfi_dw_rddata_p1_q[191:128], dfi_dw_rddata_p1_q[63:0], dfi_dw_rddata_p0_q[191:128], dfi_dw_rddata_p0_q[63:0]};
-  wire [255:0] rddata_pc1 = {dfi_dw_rddata_p1_q[255:192], dfi_dw_rddata_p1_q[127:64], dfi_dw_rddata_p0_q[255:192], dfi_dw_rddata_p0_q[127:64]};
+  wire selected_rd_valid_pc0;
+  wire selected_rd_valid_pc1;
+  wire [255:0] rddata_pc0;
+  wire [255:0] rddata_pc1;
 
-  wire pc0_wr_issue = (pc_state[0] == PC_WR_BURST);
-  wire pc1_wr_issue = (pc_state[1] == PC_WR_BURST);
-  wire pc0_rd_issue = (pc_state[0] == PC_RD_BURST);
-  wire pc1_rd_issue = (pc_state[1] == PC_RD_BURST);
+  assign selected_rd_valid_pc0 = (dfi_dw_rddata_valid_q[1:0] != 2'b00);
+  assign selected_rd_valid_pc1 = (dfi_dw_rddata_valid_q[3:2] != 2'b00);
+  assign rddata_pc0[127:0]   = {dfi_dw_rddata_p0_q[191:128], dfi_dw_rddata_p0_q[63:0]};
+  assign rddata_pc0[255:128] = {dfi_dw_rddata_p1_q[191:128], dfi_dw_rddata_p1_q[63:0]};
+  assign rddata_pc1[127:0]   = {dfi_dw_rddata_p0_q[255:192], dfi_dw_rddata_p0_q[127:64]};
+  assign rddata_pc1[255:128] = {dfi_dw_rddata_p1_q[255:192], dfi_dw_rddata_p1_q[127:64]};
 
-  wire [3:0] pc0_ba0 = bank_pair_to_ba0(pc_bank_pair[0]);
-  wire [3:0] pc0_ba1 = alt_bank(pc0_ba0);
-  wire [3:0] pc1_ba0 = bank_pair_to_ba0(pc_bank_pair[1]);
-  wire [3:0] pc1_ba1 = alt_bank(pc1_ba0);
+  wire pc0_wr_issue;
+  wire pc1_wr_issue;
+  wire pc0_rd_issue;
+  wire pc1_rd_issue;
+
+  assign pc0_wr_issue = (pc_state[0] == PC_WR_BURST);
+  assign pc1_wr_issue = (pc_state[1] == PC_WR_BURST);
+  assign pc0_rd_issue = (pc_state[0] == PC_RD_BURST);
+  assign pc1_rd_issue = (pc_state[1] == PC_RD_BURST);
+
+  wire [3:0] pc0_ba0;
+  wire [3:0] pc0_ba1;
+  wire [3:0] pc1_ba0;
+  wire [3:0] pc1_ba1;
+
+  assign pc0_ba0 = bank_pair_to_ba0(pc_bank_pair[0]);
+  assign pc0_ba1 = alt_bank(pc0_ba0);
+  assign pc1_ba0 = bank_pair_to_ba0(pc_bank_pair[1]);
+  assign pc1_ba1 = alt_bank(pc1_ba0);
 
   assign open_req[0] = (pc_state[0] == PC_WAIT_OPEN);
   assign open_req[1] = (pc_state[1] == PC_WAIT_OPEN);
   assign close_req[0] = (pc_state[0] == PC_WAIT_PRE);
   assign close_req[1] = (pc_state[1] == PC_WAIT_PRE);
 
-  wire [15:0] col_cmd0_n = pc0_wr_issue ? enc_wr(op_sid, 1'b0, col_cnt[0][0] ? pc0_ba1 : pc0_ba0, col_cnt[0][5:1]) : pc0_rd_issue ? enc_rd(op_sid, 1'b0, col_cnt[0][0] ? pc0_ba1 : pc0_ba0, col_cnt[0][5:1]) : COL_NOP;
-  wire [15:0] col_cmd1_n = pc1_wr_issue ? enc_wr(op_sid, 1'b1, col_cnt[1][0] ? pc1_ba1 : pc1_ba0, col_cnt[1][5:1]) : pc1_rd_issue ? enc_rd(op_sid, 1'b1, col_cnt[1][0] ? pc1_ba1 : pc1_ba0, col_cnt[1][5:1]) : COL_NOP;
+  logic [15:0] col_cmd0_n;
+  logic [15:0] col_cmd1_n;
 
-  wire [255:0] wrdata_pc0_p0 = {64'h0, pc_bram_din[0][127:64], 64'h0, pc_bram_din[0][63:0]};
-  wire [255:0] wrdata_pc0_p1 = {64'h0, pc_bram_din[0][255:192], 64'h0, pc_bram_din[0][191:128]};
-  wire [255:0] wrdata_pc1_slot1_p1 = {pc_bram_din[1][127:64], 64'h0, pc_bram_din[1][63:0], 64'h0};
-  wire [255:0] wrdata_pc1_slot1_late_p0 = {pc_bram_din[1][255:192], 64'h0, pc_bram_din[1][191:128], 64'h0};
+  always_comb begin
+    logic [3:0] ba0, ba1;
+    ba0 = col_cnt[0][0] ? pc0_ba1 : pc0_ba0;
+    ba1 = col_cnt[1][0] ? pc1_ba1 : pc1_ba0;
 
-  wire [255:0] wrdata_now_p0 = wr_bram_rd_valid_d2[0] ? wrdata_pc0_p0 : 256'h0;
-  wire [255:0] wrdata_now_p1 = (wr_bram_rd_valid_d2[0] ? wrdata_pc0_p1 : 256'h0) | (wr_bram_rd_valid_d2[1] ? wrdata_pc1_slot1_p1 : 256'h0);
-  wire [255:0] wrdata_now_late_p0 = wr_bram_rd_valid_d2[1] ? wrdata_pc1_slot1_late_p0 : 256'h0;
-  wire wrdata_valid_now = |wr_bram_rd_valid_d2;
-  wire wrdata_late_valid_now = wr_bram_rd_valid_d2[1];
+    col_cmd0_n = pc0_rd_issue ? enc_rd(op_sid, 1'b0, ba0, col_cnt[0][5:1]) : COL_NOP;
+    col_cmd0_n = pc0_wr_issue ? enc_wr(op_sid, 1'b0, ba0, col_cnt[0][5:1]) : col_cmd0_n;
+    col_cmd1_n = pc1_rd_issue ? enc_rd(op_sid, 1'b1, ba1, col_cnt[1][5:1]) : COL_NOP;
+    col_cmd1_n = pc1_wr_issue ? enc_wr(op_sid, 1'b1, ba1, col_cnt[1][5:1]) : col_cmd1_n;
+  end
+
+  wire [255:0] wrdata_pc0_p0;
+  wire [255:0] wrdata_pc0_p1;
+  wire [255:0] wrdata_pc1_slot1_p1;
+  wire [255:0] wrdata_pc1_slot1_late_p0;
+
+  assign wrdata_pc0_p0 = {64'h0, pc_bram_din[0][127:64], 64'h0, pc_bram_din[0][63:0]};
+  assign wrdata_pc0_p1 = {64'h0, pc_bram_din[0][255:192], 64'h0, pc_bram_din[0][191:128]};
+  assign wrdata_pc1_slot1_p1 = {pc_bram_din[1][127:64], 64'h0, pc_bram_din[1][63:0], 64'h0};
+  assign wrdata_pc1_slot1_late_p0 = {pc_bram_din[1][255:192], 64'h0, pc_bram_din[1][191:128], 64'h0};
+
+  logic [255:0] wrdata_now_p0;
+  logic [255:0] wrdata_now_p1;
+  logic [255:0] wrdata_now_late_p0;
+  wire wrdata_valid_now;
+  wire wrdata_late_valid_now;
+
+  always_comb begin
+    logic [255:0] pc0_p1, pc1_p1;
+    pc0_p1 = wr_bram_rd_valid_d2[0] ? wrdata_pc0_p1 : '0;
+    pc1_p1 = wr_bram_rd_valid_d2[1] ? wrdata_pc1_slot1_p1 : '0;
+    wrdata_now_p0 = wr_bram_rd_valid_d2[0] ? wrdata_pc0_p0 : '0;
+    wrdata_now_p1 = pc0_p1 | pc1_p1;
+    wrdata_now_late_p0 = wr_bram_rd_valid_d2[1] ? wrdata_pc1_slot1_late_p0 : '0;
+  end
+  assign wrdata_valid_now = |wr_bram_rd_valid_d2;
+  assign wrdata_late_valid_now = wr_bram_rd_valid_d2[1];
 
   logic [255:0] wrdata_pipe_p0[0:WRDATA_CAPTURE_DELAY_CYC-1];
   logic [255:0] wrdata_pipe_p1[0:WRDATA_CAPTURE_DELAY_CYC-1];
@@ -867,41 +957,113 @@ module bank_tile_handler_ch_phy_core #(
   logic [1:0] pc_row_open;
   logic [REF_BUSY_PIPE_CYC-1:0] ref_busy_valid;
   logic [5:0] ref_busy_bank_pipe[0:REF_BUSY_PIPE_CYC-1];
-  wire ref_req;
+  logic ref_req;
   wire ref_grant;
-  wire ref_fill_fire;
-  wire ref_set_done;
+  wire ref_deferred;
+  logic ref_fill_fire;
+  logic ref_set_done;
   wire [31:0] busy_banks_pc0;
   wire [31:0] busy_banks_pc1;
-  wire [31:0] pending_open_banks_pc0;
-  wire [31:0] pending_open_banks_pc1;
-  wire [63:0] ref_pending_after_clear;
-  wire [63:0] ref_pending_after_fill;
+  logic [31:0] pending_open_banks_pc0;
+  logic [31:0] pending_open_banks_pc1;
+  logic [63:0] ref_blocked_banks;
+  logic [63:0] ref_pending_after_clear;
+  logic [63:0] ref_pending_after_fill;
 
   assign busy_banks_pc0 = open_bank_mask[0];
   assign busy_banks_pc1 = open_bank_mask[1];
   // Exclude bank pairs waiting to open
-  assign pending_open_banks_pc0 = open_req[0] ? ((32'h1 << bank_id(op_sid, pc0_ba0)) | (32'h1 << bank_id(op_sid, pc0_ba1))) : 32'h0;
-  assign pending_open_banks_pc1 = open_req[1] ? ((32'h1 << bank_id(op_sid, pc1_ba0)) | (32'h1 << bank_id(op_sid, pc1_ba1))) : 32'h0;
-  wire [63:0] ref_blocked_banks = {busy_banks_pc1 | pending_open_banks_pc1, busy_banks_pc0 | pending_open_banks_pc0} | ref_bank_busy;
+  always_comb begin
+    pending_open_banks_pc0 = open_req[0] ? bank_pair_mask(op_sid, pc0_ba0, pc0_ba1) : '0;
+    pending_open_banks_pc1 = open_req[1] ? bank_pair_mask(op_sid, pc1_ba0, pc1_ba1) : '0;
+    ref_blocked_banks[31:0] = busy_banks_pc0 | pending_open_banks_pc0 | ref_bank_busy[31:0];
+    ref_blocked_banks[63:32] = busy_banks_pc1 | pending_open_banks_pc1 | ref_bank_busy[63:32];
+  end
   // Register the blocked-bank mask before scanning
-  wire [63:0] ref_scan_safe_mask = ref_scan_oh & ref_pending & ~r_ref_blocked_banks;
-  wire ref_scan_safe = |ref_scan_safe_mask;
-  wire [63:0] ref_req_safe_mask = ref_req_oh & ref_pending & ~r_ref_blocked_banks;
-  wire ref_req_safe = |ref_req_safe_mask;
+  wire [63:0] ref_scan_safe_mask;
+  wire ref_scan_safe;
+  wire [63:0] ref_req_safe_mask;
+  wire ref_req_safe;
+
+  assign ref_scan_safe_mask = ref_scan_oh & ref_pending & ~r_ref_blocked_banks;
+  assign ref_scan_safe = |ref_scan_safe_mask;
+  assign ref_req_safe_mask = ref_req_oh & ref_pending & ~r_ref_blocked_banks;
+  assign ref_req_safe = |ref_req_safe_mask;
   always_ff @(posedge clk) begin
     if (!rstn) r_ref_blocked_banks <= 64'h0;
     else r_ref_blocked_banks <= ref_blocked_banks;
   end
-  assign ref_req = (ref_state == RF_SWEEP) && (ref_gap_timer == {REF_GAP_TIMER_WIDTH{1'b0}}) && ref_req_valid && ref_req_safe;
-  wire ref_grant_any = ref_grant;
-  wire [63:0] ref_grant_mask = ref_grant ? (64'h1 << ref_target_latched) : 64'h0;
-  wire [63:0] ref_pending_after_grant = ref_pending & ~ref_grant_mask;
-  wire [63:0] ref_exit_mask = ref_busy_valid[REF_BUSY_LAST_TAP] ? (64'h1 << ref_busy_bank_pipe[REF_BUSY_LAST_TAP]) : 64'h0;
-  assign ref_pending_after_clear = ((ref_state == RF_SWEEP) && ref_grant_any) ? ref_pending_after_grant : ref_pending;
-  assign ref_set_done = (ref_state == RF_SWEEP) && (ref_pending_after_clear == 64'h0);
-  assign ref_fill_fire = (ref_state == RF_IDLE) && (ref_pending == 64'h0) && (!ref_reload_wait || (ref_reload_timer == {REF_RELOAD_TIMER_WIDTH{1'b0}}));
-  assign ref_pending_after_fill = ref_fill_fire ? 64'hffff_ffff_ffff_ffff : ref_pending_after_clear;
+  wire [63:0] ref_grant_mask;
+
+  assign ref_grant_mask = ref_grant ? (64'h1 << ref_target_latched) : 64'h0;
+  logic issue_ref;
+  // Keep skipped banks pending until REFsb issues
+  logic [63:0] ref_postponed;
+  logic [63:0] scan_skip;
+  logic [63:0] transfer_skip;
+  logic [63:0] postponed_next;
+
+  always_comb begin
+    scan_skip = (ref_gap_timer == '0) ? ref_scan_oh : '0;
+    scan_skip = ref_req_valid ? ref_req_oh : scan_skip;
+    transfer_skip = scan_skip & ref_pending & ~ref_bank_busy & (r_ref_blocked_banks | ref_blocked_banks);
+    postponed_next = ref_postponed | transfer_skip | (ref_deferred ? (64'h1 << ref_target_latched) : '0);
+    postponed_next = postponed_next & ~ref_grant_mask;
+  end
+  always_ff @(posedge clk) begin
+    if (!rstn || !ready || ref_fill_fire) ref_postponed <= '0;
+    else if (ref_state == RF_SWEEP) ref_postponed <= postponed_next;
+  end
+
+  // Prioritize deferred refreshes once all due banks in the two pairs are free
+  wire [5:0] catchup_bank [0:3];
+  assign catchup_bank[0] = {1'b0, op_sid, pc0_ba0};
+  assign catchup_bank[1] = {1'b0, op_sid, pc0_ba1};
+  assign catchup_bank[2] = {1'b1, op_sid, pc1_ba0};
+  assign catchup_bank[3] = {1'b1, op_sid, pc1_ba1};
+  wire [3:0] catchup_due, catchup_blocked;
+  for (genvar k = 0; k < 4; k++) begin : g_catchup_bank
+    assign catchup_due[k] = ref_postponed[catchup_bank[k]];
+    assign catchup_blocked[k] = ref_blocked_banks[catchup_bank[k]];
+  end
+  wire catchup_ready;
+  logic [5:0] catchup_target;
+
+  assign catchup_ready = (|catchup_due) && !(|(catchup_due & catchup_blocked));
+  always_comb begin
+    catchup_target = catchup_bank[3];
+    for (int k = 2; k >= 0; k--) begin
+      catchup_target = catchup_due[k] ? catchup_bank[k] : catchup_target;
+    end
+  end
+  function automatic logic catchup_member(input logic [5:0] bank);
+    return bank[4] == op_sid && {bank[3],bank[1:0]} == pc_bank_pair[bank[5]];
+  endfunction
+  logic [REF_GAP_TIMER_WIDTH-1:0] catchup_gap;
+  logic row_ref_catchup;
+  // Selection precedes the pin command by one cycle.
+  always_ff @(posedge clk) begin
+    if (!rstn || !ready) catchup_gap <= '0;
+    else if (issue_ref) catchup_gap <= REF_GAP_TIMER_WIDTH'((TRREFD_RR_DFI_CYC > 2) ? TRREFD_RR_DFI_CYC - 2 : 0);
+    else if (catchup_gap != 0) catchup_gap <= catchup_gap - 1'b1;
+  end
+  wire ref_grant_any;
+  wire [63:0] ref_pending_after_grant;
+  wire [63:0] ref_exit_mask;
+
+  assign ref_grant_any = ref_grant;
+  assign ref_pending_after_grant = ref_pending & ~ref_grant_mask;
+  assign ref_exit_mask = ref_busy_valid[REF_BUSY_LAST_TAP] ? (64'h1 << ref_busy_bank_pipe[REF_BUSY_LAST_TAP]) : 64'h0;
+
+  always_comb begin
+    logic reload_done;
+    reload_done = !ref_reload_wait || (ref_reload_timer == '0);
+    ref_req = (ref_state == RF_SWEEP) && (ref_gap_timer == '0) && ref_req_valid && ref_req_safe;
+    ref_pending_after_clear = ((ref_state == RF_SWEEP) && ref_grant_any) ? ref_pending_after_grant : ref_pending;
+    ref_set_done = (ref_state == RF_SWEEP) && (ref_pending_after_clear == '0);
+    ref_fill_fire = (ref_state == RF_IDLE) && (ref_pending == '0) && reload_done;
+    ref_pending_after_fill = ref_fill_fire ? '1 : ref_pending_after_clear;
+  end
 
   always_ff @(posedge clk) begin
     if (!rstn) begin
@@ -945,8 +1107,10 @@ module bank_tile_handler_ch_phy_core #(
             if (ref_grant_any) begin
               ref_req_valid <= 1'b0;
               ref_req_oh <= 64'h0;
-              ref_scan_idx <= ref_target_latched + 6'h1;
-              ref_scan_oh <= {ref_grant_mask[62:0], ref_grant_mask[63]};
+              if (!row_ref_catchup) begin
+                ref_scan_idx <= ref_target_latched + 6'h1;
+                ref_scan_oh <= {ref_grant_mask[62:0], ref_grant_mask[63]};
+              end
               if (ref_pending_after_grant == 64'h0) begin
                 ref_gap_timer <= {REF_GAP_TIMER_WIDTH{1'b0}};
               end
@@ -960,7 +1124,7 @@ module bank_tile_handler_ch_phy_core #(
               ref_gap_timer <= {REF_GAP_TIMER_WIDTH{1'b0}};
             end
             else if (ref_req_valid) begin
-              if (!ref_req_safe) begin
+              if (!ref_req_safe || ref_deferred) begin
                 ref_req_valid <= 1'b0;
                 ref_scan_idx <= ref_req_bank + 6'h1;
                 ref_scan_oh <= {ref_req_oh[62:0], ref_req_oh[63]};
@@ -1029,7 +1193,8 @@ module bank_tile_handler_ch_phy_core #(
     end
   end
 
-  // Row command arbitration
+  //----------- Row command arbitration ------------------------------------------------------------
+  // In ROW_IDLE the arbiter selects an ACT pair, a PRE pair, or one REFsb.
   row_state_t row_state;
   logic [ROW_TIMER_WIDTH-1:0] row_timer;
   logic row_pc;
@@ -1040,33 +1205,134 @@ module bank_tile_handler_ch_phy_core #(
   // REFSB-to-ACT gap
   logic [REF_GAP_TIMER_WIDTH-1:0] row_ref_gap;
   logic row_req_valid;
-  row_req_kind_t row_req_kind;
-  logic row_req_pc;
-  logic row_req_is_write;
   logic [5:0] row_req_ref_target;
 
   assign open_done = open_done_r;
   assign close_done = close_done_r;
   assign ref_grant = ref_grant_r;
-  wire pc0_open_bank_ready = !ref_bank_busy[{1'b0, bank_id(op_sid, pc0_ba0)}] && !ref_bank_busy[{1'b0, bank_id(op_sid, pc0_ba1)}];
-  wire pc1_open_bank_ready = !ref_bank_busy[{1'b1, bank_id(op_sid, pc1_ba0)}] && !ref_bank_busy[{1'b1, bank_id(op_sid, pc1_ba1)}];
-  wire [3:0] row_ba0 = row_pc ? pc1_ba0 : pc0_ba0;
-  wire [3:0] row_ba1 = row_pc ? pc1_ba1 : pc0_ba1;
-  wire [31:0] opened_bank_bits = (32'h1 << bank_id(op_sid, row_ba0)) | (32'h1 << bank_id(op_sid, row_ba1));
-  wire row_req_next_close0 = close_req[0] && pc_row_open[0];
-  wire row_req_next_close1 = close_req[1] && pc_row_open[1];
-  wire row_req_next_open0 = open_req[0] && !pc_row_open[0] && pc0_open_bank_ready && (row_ref_gap == {REF_GAP_TIMER_WIDTH{1'b0}});
-  wire row_req_next_open1 = open_req[1] && !pc_row_open[1] && pc1_open_bank_ready && (row_ref_gap == {REF_GAP_TIMER_WIDTH{1'b0}});
-  // After the gap, opens take priority over refresh
-  wire row_req_next_ref = ref_req && !ref_grant_r && (row_ref_gap == {REF_GAP_TIMER_WIDTH{1'b0}});
-  wire row_req_next_valid = row_req_next_close0 || row_req_next_close1 || row_req_next_open0 || row_req_next_open1 || row_req_next_ref;
-  row_req_kind_t row_req_next_kind;
-  assign row_req_next_kind = (row_req_next_close0 || row_req_next_close1) ? ROW_REQ_CLOSE : (row_req_next_open0 || row_req_next_open1) ? ROW_REQ_OPEN : row_req_next_ref ? ROW_REQ_REF : ROW_REQ_NONE;
-  wire row_req_next_pc = row_req_next_close0 ? 1'b0 : row_req_next_close1 ? 1'b1 : row_req_next_open0 ? 1'b0 : row_req_next_open1 ? 1'b1 : row_req_next_ref ? ref_req_bank[5] : 1'b0;
-  wire row_req_next_is_write = row_req_next_open0 ? pc_is_write[0] : row_req_next_open1 ? pc_is_write[1] : 1'b0;
-  wire [5:0] row_req_next_ref_target = row_req_next_ref ? ref_req_bank : 6'h0;
-  wire [11:0] row_cmd0_n = (row_state == ROW_OPEN_ACT0) ? enc_act_row0(op_sid, row_pc, row_ba0, pc_row[row_pc]) : (row_state == ROW_OPEN_ACT1) ? enc_act_row0(op_sid, row_pc, row_ba1, pc_row[row_pc]) : (row_state == ROW_PRE0 && row_pc == 1'b0) ? enc_pre(op_sid, 1'b0, row_ba0) : (row_state == ROW_PRE1 && row_pc == 1'b0) ? enc_pre(op_sid, 1'b0, row_ba1) : (row_state == ROW_REF && row_pc == 1'b0) ? enc_refsb(ref_target_latched[4], 1'b0, ref_target_latched[3:0]) : ROW_NOP;
-  wire [11:0] row_cmd1_n = (row_state == ROW_OPEN_ACT0) ? enc_act_row1(pc_row[row_pc]) : (row_state == ROW_OPEN_ACT1) ? enc_act_row1(pc_row[row_pc]) : (row_state == ROW_PRE0 && row_pc == 1'b1) ? enc_pre(op_sid, 1'b1, row_ba0) : (row_state == ROW_PRE1 && row_pc == 1'b1) ? enc_pre(op_sid, 1'b1, row_ba1) : (row_state == ROW_REF && row_pc == 1'b1) ? enc_refsb(ref_target_latched[4], 1'b1, ref_target_latched[3:0]) : ROW_NOP;
+  // If a bank leaves tRFCsb on this edge its ACT can be scheduled now.
+  wire [63:0] banks_in_recovery;
+  logic pc0_open_bank_ready;
+  logic pc1_open_bank_ready;
+  wire [3:0] row_ba0;
+  wire [3:0] row_ba1;
+  wire [31:0] opened_bank_bits;
+
+  assign banks_in_recovery = ref_bank_busy & ~ref_exit_mask;
+  always_comb begin
+    logic [1:0] pc0_recovering, pc1_recovering;
+    pc0_recovering[0] = banks_in_recovery[{1'b0, bank_id(op_sid, pc0_ba0)}];
+    pc0_recovering[1] = banks_in_recovery[{1'b0, bank_id(op_sid, pc0_ba1)}];
+    pc1_recovering[0] = banks_in_recovery[{1'b1, bank_id(op_sid, pc1_ba0)}];
+    pc1_recovering[1] = banks_in_recovery[{1'b1, bank_id(op_sid, pc1_ba1)}];
+    pc0_open_bank_ready = !(|pc0_recovering);
+    pc1_open_bank_ready = !(|pc1_recovering);
+  end
+  assign row_ba0 = row_pc ? pc1_ba0 : pc0_ba0;
+  assign row_ba1 = row_pc ? pc1_ba1 : pc0_ba1;
+  assign opened_bank_bits = bank_pair_mask(op_sid, row_ba0, row_ba1);
+  // Writeback row commands yield to a peer read that is draining or closing
+  wire [1:0] allow_write_row;
+  for (genvar p = 0; p < 2; p++) begin : g_write_row
+    wire peer_closing;
+    assign peer_closing = pc_state[1-p] inside {PC_RD_DRAIN, PC_RD_TRTP, PC_WAIT_PRE};
+    assign allow_write_row[p] = pc_is_write[1-p] || !pc_row_open[1-p] || !peer_closing;
+  end
+  // Reserving a read before both banks are ready can delay a peer PRE on an idle bus
+  localparam integer ROW_GROUP_CYC = TRRD_DFI_CYC + ROW_TIMER_MAX + 2;
+  localparam integer RESERVE_TAP = REF_BUSY_LAST_TAP > ROW_GROUP_CYC ? REF_BUSY_LAST_TAP - ROW_GROUP_CYC : 0;
+  wire [5:0] recovering_bank;
+
+  assign recovering_bank = ref_busy_bank_pipe[RESERVE_TAP];
+  logic [1:0] reserve_read;
+  wire [1:0] priority_row;
+  for (genvar p=0; p<2; p++) begin : g_reserve_read
+    logic reserve_pending_read;
+    assign priority_row[p] = reserve_read[p] && (pc_state[p] inside {PC_WAIT_OPEN, PC_RD_DRAIN, PC_RD_TRTP, PC_WAIT_PRE});
+    always_comb begin
+      logic same_pc_sid, same_pair;
+      same_pc_sid = (recovering_bank[5:4] == {p[0], op_sid});
+      same_pair = ({recovering_bank[3], recovering_bank[1:0]} == pc_bank_pair[p]);
+      reserve_pending_read = open_req[p] && !pc_is_write[p] && ref_busy_valid[RESERVE_TAP] && same_pc_sid && same_pair;
+    end
+    always_ff @(posedge clk) begin
+      if (!rstn || pc_state[p] == PC_IDLE) reserve_read[p] <= 1'b0;
+      else if (reserve_pending_read) reserve_read[p] <= 1'b1;
+    end
+  end
+  logic row_req_next_close0;
+  logic row_req_next_close1;
+  logic row_req_next_open0;
+  logic row_req_next_open1;
+  logic row_req_next_ref;
+
+  always_comb begin
+    logic [1:0] row_allowed;
+    logic gap_done;
+    for (int pc = 0; pc < 2; pc++) begin
+      row_allowed[pc] = (!priority_row[1-pc] || priority_row[pc]) && (!pc_is_write[pc] || allow_write_row[pc]);
+    end
+    gap_done = (row_ref_gap == '0);
+    row_req_next_close0 = row_allowed[0] && close_req[0] && pc_row_open[0];
+    row_req_next_close1 = row_allowed[1] && close_req[1] && pc_row_open[1];
+    row_req_next_open0 = row_allowed[0] && open_req[0] && !pc_row_open[0] && pc0_open_bank_ready && gap_done;
+    row_req_next_open1 = row_allowed[1] && open_req[1] && !pc_row_open[1] && pc1_open_bank_ready && gap_done;
+    row_req_next_ref = !(|(priority_row & open_req)) && ref_req && !ref_grant_r && gap_done;
+  end
+
+  // Recheck for a new transfer at REFsb issue and keep skipped banks pending
+  wire ref_pc;
+  wire [2:0] ref_pair;
+  logic ref_ctrl_valid;
+  logic [AXIS_DATA_WIDTH-1:0] ref_ctrl;
+  logic ref_transfer_pending;
+  wire held_for_catchup;
+
+  assign ref_pc = ref_target_latched[5];
+  assign ref_pair = {ref_target_latched[3], ref_target_latched[1:0]};
+  assign held_for_catchup = ref_postponed[ref_target_latched] && catchup_member(ref_target_latched);
+  assign ref_deferred = (row_state == ROW_REF) && !issue_ref && (ref_target_latched == ref_req_bank);
+
+  always_comb begin
+    logic current_matches, pending_matches, target_available;
+    ref_ctrl_valid = pc_ctrl_stage_valid[ref_pc] || (ref_pc ? pc1_ctrl_stage_load : pc0_ctrl_stage_load);
+    ref_ctrl = ref_pc ? pc1_ctrl.data : pc0_ctrl.data;
+    ref_ctrl = pc_ctrl_stage_valid[ref_pc] ? pc_ctrl_stage_data[ref_pc] : ref_ctrl;
+
+    current_matches = ref_ctrl_valid && ctrl_targets_pair(ref_ctrl, pc_bank_pair[ref_pc], ref_pair);
+    pending_matches = ctrl_targets_pair(pc_ctrl_pending_data[ref_pc], pc_bank_pair[ref_pc], ref_pair);
+    ref_transfer_pending = (ref_target_latched[4] == op_sid) && (current_matches || (pc_ctrl_pending[ref_pc] && pending_matches));
+    target_available = ref_pending[ref_target_latched] && !ref_blocked_banks[ref_target_latched] && !ref_transfer_pending;
+    issue_ref = (row_state == ROW_REF) && (row_ref_catchup || !held_for_catchup) && target_available;
+  end
+
+  logic [11:0] row_cmd0_n;
+  logic [11:0] row_cmd1_n;
+
+  always_comb begin
+    logic [11:0] cmd[0:1];
+    logic act0, act1;
+
+    // PRE and REFsb use only the selected pseudo-channel
+    for (int pc = 0; pc < 2; pc++) begin
+      logic selected, refresh, pre0, pre1;
+      selected = (row_pc == pc[0]);
+      refresh = selected && issue_ref;
+      pre0 = selected && (row_state == ROW_PRE0);
+      pre1 = selected && (row_state == ROW_PRE1);
+
+      cmd[pc] = refresh ? enc_refsb(ref_target_latched[4], pc[0], ref_target_latched[3:0]) : ROW_NOP;
+      cmd[pc] = pre1 ? enc_pre(op_sid, pc[0], row_ba1) : cmd[pc];
+      cmd[pc] = pre0 ? enc_pre(op_sid, pc[0], row_ba0) : cmd[pc];
+    end
+
+    // ACT drives both halves of the row bus
+    act0 = (row_state == ROW_OPEN_ACT0);
+    act1 = (row_state == ROW_OPEN_ACT1);
+    row_cmd0_n = act1 ? enc_act_row0(op_sid, row_pc, row_ba1, pc_row[row_pc]) : cmd[0];
+    row_cmd0_n = act0 ? enc_act_row0(op_sid, row_pc, row_ba0, pc_row[row_pc]) : row_cmd0_n;
+    row_cmd1_n = (act0 || act1) ? enc_act_row1(pc_row[row_pc]) : cmd[1];
+  end
 
   always_ff @(posedge clk) begin
     if (!rstn) begin
@@ -1075,6 +1341,7 @@ module bank_tile_handler_ch_phy_core #(
       row_pc <= 1'b0;
       row_is_write <= 1'b0;
       ref_target_latched <= 6'h0;
+      row_ref_catchup <= 1'b0;
       open_bank_mask[0] <= 32'h0;
       open_bank_mask[1] <= 32'h0;
       pc_row_open <= 2'b00;
@@ -1083,9 +1350,6 @@ module bank_tile_handler_ch_phy_core #(
       ref_grant_r <= 1'b0;
       row_ref_gap <= {REF_GAP_TIMER_WIDTH{1'b0}};
       row_req_valid <= 1'b0;
-      row_req_kind <= ROW_REQ_NONE;
-      row_req_pc <= 1'b0;
-      row_req_is_write <= 1'b0;
       row_req_ref_target <= 6'h0;
     end
     else begin
@@ -1100,35 +1364,31 @@ module bank_tile_handler_ch_phy_core #(
           open_done_r <= 2'b00;
           close_done_r <= 2'b00;
           ref_grant_r <= 1'b0;
-          if (row_req_valid) begin
-            row_pc <= row_req_pc;
-            row_timer <= {ROW_TIMER_WIDTH{1'b0}};
-            row_req_valid <= 1'b0;
-            row_req_kind <= ROW_REQ_NONE;
-            case (row_req_kind)
-              ROW_REQ_CLOSE: begin
-                row_state <= ROW_PRE0;
-              end
-              ROW_REQ_OPEN: begin
-                row_is_write <= row_req_is_write;
-                row_state <= ROW_OPEN_ACT0;
-              end
-              ROW_REQ_REF: begin
-                ref_target_latched <= row_req_ref_target;
-                row_state <= ROW_REF;
-              end
-              default: begin
-                row_state <= ROW_IDLE;
-              end
-            endcase
+          row_req_valid <= 1'b0;
+          if (row_req_next_close0 || row_req_next_close1) begin
+            row_pc <= !row_req_next_close0;
+            row_state <= ROW_PRE0;
+          end
+          else if (row_req_next_open0 || row_req_next_open1) begin
+            row_pc <= !row_req_next_open0;
+            row_is_write <= row_req_next_open0 ? pc_is_write[0] : pc_is_write[1];
+            row_state <= ROW_OPEN_ACT0;
+          end
+          else if (catchup_ready && catchup_gap == 0 && !ref_grant_r) begin
+            row_pc <= catchup_target[5];
+            ref_target_latched <= catchup_target;
+            row_ref_catchup <= 1'b1;
+            row_state <= ROW_REF;
+          end
+          else if (row_req_valid) begin
+            row_pc <= row_req_ref_target[5];
+            ref_target_latched <= row_req_ref_target;
+            row_ref_catchup <= 1'b0;
+            row_state <= ROW_REF;
           end
           else begin
-            row_req_valid <= row_req_next_valid;
-            row_req_kind <= row_req_next_kind;
-            row_req_pc <= row_req_next_pc;
-            row_req_is_write <= row_req_next_is_write;
-            row_req_ref_target <= row_req_next_ref_target;
-            row_state <= ROW_IDLE;
+            row_req_valid <= row_req_next_ref;
+            if (row_req_next_ref) row_req_ref_target <= ref_req_bank;
           end
         end
         ROW_OPEN_ACT0: begin
@@ -1220,8 +1480,8 @@ module bank_tile_handler_ch_phy_core #(
         ROW_REF: begin
           open_done_r <= 2'b00;
           close_done_r <= 2'b00;
-          ref_grant_r <= 1'b1;
-          row_ref_gap <= TRREFD_TIMER_LOAD;
+          ref_grant_r <= issue_ref;
+          if (issue_ref) row_ref_gap <= TRREFD_TIMER_LOAD;
           row_state <= ROW_IDLE;
         end
         default: begin
